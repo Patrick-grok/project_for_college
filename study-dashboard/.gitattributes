@@ -1,0 +1,4 @@
+# Единые переводы строк (LF) для всех текстовых файлов — одинаково на Windows, Mac и сервере сборки
+* text=auto eol=lf
+*.png binary
+*.ico binary

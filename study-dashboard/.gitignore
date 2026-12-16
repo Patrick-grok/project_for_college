@@ -1,0 +1,14 @@
+node_modules
+dist
+dev-dist
+.DS_Store
+
+# Переменные окружения с ключами — никогда не в Git (образец — .env.example)
+*.local
+.env
+.env.*
+!.env.example
+
+# Служебные папки хостинга и редактора
+.vercel
+.idea

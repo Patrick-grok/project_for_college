@@ -1,0 +1,23 @@
+# Настройки публикации на Netlify (бесплатный хостинг).
+# Netlify берёт код из GitHub и при каждом push сам собирает и выкладывает сайт.
+
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  # Vite 8 требует Node.js 20.19+ или 22.12+
+  NODE_VERSION = "22"
+
+# Любой адрес (/subjects, /notes...) отдаём index.html — дальше разберётся роутер.
+# (То же самое делает public/_redirects; здесь — для надёжности.)
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# service worker не кэшируем — иначе новые версии сайта приходили бы с опозданием
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"
