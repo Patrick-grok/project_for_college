@@ -3,6 +3,7 @@ import type { User } from '@supabase/supabase-js'
 import { connectUserData, disconnectUserData, isRemoteMode } from '@/data'
 import { supabase } from '@/data/supabase/client'
 import { prepareAvatar } from '@/lib/image'
+import { disablePush } from '@/lib/push'
 
 type Status = 'loading' | 'signedOut' | 'signedIn'
 
@@ -127,6 +128,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     },
     async signOut() {
       const id = user?.id
+      await disablePush().catch(console.error)
       await supabase!.auth.signOut()
       if (id) await disconnectUserData(id)
     },

@@ -5,7 +5,7 @@ export function setupPwa() {
   registerSW({
     immediate: true,
     onOfflineReady() {
-      toast.success('Приложение готово работать без интернета')
+      toast.success('Сайт готов работать без интернета')
     },
   })
 }

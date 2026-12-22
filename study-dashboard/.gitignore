@@ -5,6 +5,8 @@ dev-dist
 
 # Переменные окружения с ключами — никогда не в Git (образец — .env.example)
 *.local
+*.local.sql
+supabase/.temp
 .env
 .env.*
 !.env.example
