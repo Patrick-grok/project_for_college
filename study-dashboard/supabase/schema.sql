@@ -178,7 +178,69 @@ create table if not exists public.push_log (
 );
 alter table public.push_log enable row level security;
 grant select, insert, update, delete on public.push_log to service_role;
-grant select on public.notes, public.events, public.control_points, public.subjects to service_role;
+grant select on public.notes, public.events, public.control_points, public.subjects, public.settings to service_role;
+
+create table if not exists public.push_events (
+  id          uuid primary key default gen_random_uuid(),
+  user_id     uuid not null,
+  kind        text not null check (kind in ('subject_added', 'subject_deleted', 'score')),
+  item_id     uuid not null,
+  subject_id  uuid not null,
+  body        text not null,
+  created_at  timestamptz not null default now(),
+  batch_id    uuid,
+  batched_at  timestamptz
+);
+create index if not exists push_events_batched_idx on public.push_events (batched_at);
+alter table public.push_events enable row level security;
+grant select, insert, update, delete on public.push_events to service_role;
+
+create or replace function public.queue_subject_push()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_row public.subjects := case when tg_op = 'DELETE' then old else new end;
+begin
+  if exists (select 1 from public.push_subscriptions s where s.user_id = v_row.user_id) then
+    insert into public.push_events (user_id, kind, item_id, subject_id, body)
+    values (v_row.user_id, case when tg_op = 'DELETE' then 'subject_deleted' else 'subject_added' end,
+            v_row.id, v_row.id, v_row.name);
+  end if;
+  return null;
+end $$;
+
+drop trigger if exists queue_subject_push on public.subjects;
+create trigger queue_subject_push
+  after insert or delete on public.subjects
+  for each row execute function public.queue_subject_push();
+
+create or replace function public.queue_score_push()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if new.score is null or (tg_op = 'UPDATE' and new.score is not distinct from old.score) then
+    return null;
+  end if;
+  if exists (select 1 from public.push_subscriptions s where s.user_id = new.user_id) then
+    insert into public.push_events (user_id, kind, item_id, subject_id, body)
+    select new.user_id, 'score', new.id, new.subject_id,
+           sub.name || ' · ' || new.title || ': ' || trim_scale(new.score) || ' из ' || trim_scale(new.max_score)
+      from public.subjects sub
+     where sub.id = new.subject_id;
+  end if;
+  return null;
+end $$;
+
+drop trigger if exists queue_score_push on public.control_points;
+create trigger queue_score_push
+  after insert or update on public.control_points
+  for each row execute function public.queue_score_push();
 
 create or replace function public.claim_due_notifications()
 returns table (
@@ -191,9 +253,55 @@ volatile
 set search_path = ''
 as $$
   delete from public.push_log l where l.sent_at < now() - interval '7 days';
+  delete from public.push_events e where e.batched_at < now() - interval '1 day';
+
+  update public.push_events e
+     set batch_id = b.batch_id, batched_at = now()
+    from (
+      select p.user_id, gen_random_uuid() as batch_id
+        from public.push_events p
+       where p.batch_id is null
+       group by p.user_id
+      having max(p.created_at) < now() - interval '10 seconds'
+    ) b
+   where e.user_id = b.user_id and e.batch_id is null;
 
   with subs as (
     select s.*, now() at time zone s.timezone as local_now from public.push_subscriptions s
+  ),
+  changes as (
+    select distinct on (e.batch_id, e.kind, e.item_id) e.*
+      from public.push_events e
+     where e.batched_at > now() - interval '1 hour'
+       and not exists (
+         select 1 from public.push_events x
+          where x.batch_id = e.batch_id and x.subject_id = e.subject_id
+            and ((e.kind = 'subject_added' and x.kind = 'subject_deleted')
+              or (e.kind = 'subject_deleted' and x.kind = 'subject_added')
+              or (e.kind = 'score' and x.kind in ('subject_added', 'subject_deleted')))
+       )
+     order by e.batch_id, e.kind, e.item_id, e.created_at desc
+  ),
+  deadlines as (
+    select s.id as subscription_id, s.user_id, s.local_now, i.*,
+           row_number() over (partition by s.id order by i.date, i.time nulls last, i.label) as n,
+           count(*) over (partition by s.id) as total
+      from subs s
+      left join public.settings st on st.user_id = s.user_id
+      join lateral (
+        select e.date, nullif(e.time, '') as time,
+               case e.type when 'deadline' then 'дедлайн: ' when 'exam' then 'экзамен: '
+                           when 'coursework' then 'курсовой: ' else '' end || e.title as label
+          from public.events e
+         where e.user_id = s.user_id and not e.done
+        union all
+        select c.date, null, 'КТ: ' || sub.name || ' · ' || c.title
+          from public.control_points c
+          join public.subjects sub on sub.id = c.subject_id
+         where c.user_id = s.user_id and c.score is null
+      ) i on i.date >= s.local_now::date and i.date < s.local_now::date + coalesce(st.urgent_days, 3)
+     where extract(hour from s.local_now) in (9, 17)
+       and (i.date > s.local_now::date or i.time is null or i.time >= to_char(s.local_now, 'HH24:MI'))
   ),
   due as (
     select s.id as subscription_id, 'note' as kind, n.id as ref_id, n.reminder_at::text as due_key,
@@ -204,21 +312,26 @@ as $$
       join public.notes n on n.user_id = s.user_id
      where n.reminder_at <= now() and n.reminder_at > now() - interval '1 hour'
     union all
-    select s.id, 'event', e.id, e.date::text,
-           case e.type when 'deadline' then 'Завтра дедлайн' when 'exam' then 'Завтра экзамен'
-                       when 'coursework' then 'Завтра курсовой' else 'Завтра' end,
-           e.title || coalesce(' · ' || nullif(e.time, ''), ''),
+    select d.subscription_id, 'deadlines-' || to_char(d.local_now, 'YYYY-MM-DD-HH24'), d.user_id, '',
+           'Ближайшие сроки',
+           string_agg(
+             case d.date - d.local_now::date when 0 then 'Сегодня' when 1 then 'Завтра' else to_char(d.date, 'DD.MM') end
+               || coalesce(' в ' || d.time, '') || ' — ' || d.label,
+             E'\n' order by d.n) filter (where d.n <= 5)
+             || case when max(d.total) > 5 then E'\nи ещё ' || max(d.total) - 5 else '' end,
            '/deadlines'
-      from subs s
-      join public.events e on e.user_id = s.user_id
-     where not e.done and e.date = s.local_now::date + 1 and extract(hour from s.local_now) = 9
+      from deadlines d
+     group by d.subscription_id, d.user_id, d.local_now
     union all
-    select s.id, 'control_point', c.id, c.date::text,
-           'Завтра КТ', sub.name || ' · ' || c.title, '/subjects/' || c.subject_id
+    select s.id, c.kind, c.batch_id, '',
+           case c.kind when 'subject_added' then case when count(*) = 1 then 'Добавлен предмет' else 'Добавлены предметы: ' || count(*) end
+                       when 'subject_deleted' then case when count(*) = 1 then 'Удалён предмет' else 'Удалены предметы: ' || count(*) end
+                       else 'Внесены баллы' end,
+           left(string_agg(c.body, E'\n' order by c.body), 300),
+           case when count(*) = 1 and c.kind <> 'subject_deleted' then '/subjects/' || min(c.subject_id::text) else '/subjects' end
       from subs s
-      join public.control_points c on c.user_id = s.user_id
-      join public.subjects sub on sub.id = c.subject_id
-     where c.score is null and c.date = s.local_now::date + 1 and extract(hour from s.local_now) = 9
+      join changes c on c.user_id = s.user_id and c.created_at >= s.created_at
+     group by s.id, c.kind, c.batch_id
   ),
   claimed as (
     insert into public.push_log as l (subscription_id, kind, ref_id, due_key)

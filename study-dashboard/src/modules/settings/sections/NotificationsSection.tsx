@@ -32,7 +32,7 @@ export function NotificationsSection() {
       <CardHeader>
         <CardTitle>Уведомления</CardTitle>
         <CardDescription>
-          Напоминания из заметок — в указанное время, о сроках и КТ — накануне в 9:00. Приходят, даже когда сайт закрыт
+          Напоминания из заметок — в указанное время, о ближайших сроках и КТ — в 9:00 и 17:00. А ещё о новых и удалённых предметах и внесённых баллах
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-wrap items-center justify-between gap-3">
